@@ -44,10 +44,20 @@ pub fn claude_status(text: &str, modified_at_ms: u64) -> Option<SessionReading> 
     })
 }
 
-/// Codex records a thread as JSONL. A thread is waiting on the user when a
-/// turn started and the file ends before that turn completes or aborts.
+/// Codex records a thread as JSONL. A thread is working when a turn started and
+/// the file ends before that turn completes or aborts.
 pub fn codex_activity(text: &str, modified_at_ms: u64) -> Option<SessionReading> {
-    let mut cwd: Option<String> = None;
+    codex_activity_with_head(None, text, modified_at_ms)
+}
+
+/// Like [`codex_activity`], with an optional slice from the start of the file so
+/// `session_meta.cwd` is preserved even when the rollout exceeds the tail window.
+pub fn codex_activity_with_head(
+    head: Option<&str>,
+    text: &str,
+    modified_at_ms: u64,
+) -> Option<SessionReading> {
+    let mut cwd: Option<String> = head.and_then(codex_cwd_from_lines);
     let mut open_turn = false;
     let mut saw_event = false;
 
@@ -56,7 +66,11 @@ pub fn codex_activity(text: &str, modified_at_ms: u64) -> Option<SessionReading>
         if line.is_empty() {
             continue;
         }
-        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        // A live JSONL writer can flush mid-line; skip incomplete records rather
+        // than dropping the entire session reading.
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
         let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let payload = value.get("payload");
         let payload_type = payload
@@ -100,6 +114,28 @@ pub fn codex_activity(text: &str, modified_at_ms: u64) -> Option<SessionReading>
     })
 }
 
+fn codex_cwd_from_lines(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(|v| v.as_str()) == Some("session_meta") {
+            if let Some(dir) = value
+                .get("payload")
+                .and_then(|p| p.get("cwd"))
+                .and_then(|v| v.as_str())
+            {
+                return Some(dir.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Kimi Code appends events to `wire.jsonl`. A turn that ended without a later
 /// message is idle; a trailing message means it is still working.
 pub fn kimi_activity(text: &str, modified_at_ms: u64) -> Option<SessionReading> {
@@ -111,7 +147,9 @@ pub fn kimi_activity(text: &str, modified_at_ms: u64) -> Option<SessionReading> 
         if line.is_empty() {
             continue;
         }
-        let value: serde_json::Value = serde_json::from_str(line).ok()?;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
         match value.get("type").and_then(|v| v.as_str()).unwrap_or("") {
             "agent.turn.started" | "agent.message.appended" => {
                 saw_turn = true;
@@ -173,6 +211,59 @@ pub fn kimi_desktop_activity(text: &str, modified_at_ms: u64) -> Option<SessionR
         activity,
         subject: None,
     })
+}
+
+/// Optional hook status file written inside Fanal's own directory
+/// (`%APPDATA%\Fanal\hooks\<agent-id>.json`) by external agent lifecycle hooks.
+/// Only `status`, short `subject`, or the last path segment of `cwd` is read.
+pub fn hook_status(text: &str, modified_at_ms: u64) -> Option<SessionReading> {
+    #[derive(Deserialize)]
+    struct Hook {
+        status: Option<String>,
+        subject: Option<String>,
+        cwd: Option<String>,
+    }
+
+    let hook: Hook = serde_json::from_str(text).ok()?;
+    let normalized = hook.status.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let activity = match normalized.as_deref() {
+        Some("busy" | "running" | "working") => Activity::Working {
+            updated_at_ms: modified_at_ms,
+        },
+        Some("needs_approval" | "waiting" | "blocked" | "attention") => {
+            Activity::NeedsConfirmation {
+                updated_at_ms: modified_at_ms,
+            }
+        }
+        Some("idle" | "ended" | "stopped" | "completed" | "done") => Activity::Idle {
+            updated_at_ms: modified_at_ms,
+        },
+        _ => return None,
+    };
+
+    let subject = hook
+        .subject
+        .as_deref()
+        .and_then(sanitize_subject)
+        .or_else(|| hook.cwd.as_deref().and_then(leaf));
+
+    Some(SessionReading { activity, subject })
+}
+
+fn sanitize_subject(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
 }
 
 /// The last path segment, so a working directory becomes a name rather than a
@@ -270,5 +361,41 @@ mod tests {
         );
         assert!(kimi_desktop_activity("{}", 400).is_none());
         assert!(kimi_desktop_activity(r#"{"agent:one":"elsewhere"}"#, 400).is_none());
+    }
+
+    #[test]
+    fn codex_skips_partial_trailing_line_and_reads_cwd_from_head() {
+        let head = "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"D:\\\\proj\\\\fanal\"}}\n";
+        let tail = "\
+{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n\
+{\"type\":\"event_msg\",\"payload\":{\"type\":\"incomp";
+        let reading = codex_activity_with_head(Some(head), tail, 500).unwrap();
+        assert_eq!(reading.activity, Activity::Working { updated_at_ms: 500 });
+        assert_eq!(reading.subject.as_deref(), Some("fanal"));
+    }
+
+    #[test]
+    fn kimi_skips_partial_trailing_line() {
+        let text = "{\"type\":\"agent.turn.started\"}\n{\"type\":\"agent.message.app";
+        let reading = kimi_activity(text, 600).unwrap();
+        assert_eq!(reading.activity, Activity::Working { updated_at_ms: 600 });
+    }
+
+    #[test]
+    fn hook_status_supports_standard_states_and_sanitizes_subject() {
+        let waiting = r#"{"status":"waiting","subject":"  auth.ts\n"}"#;
+        let reading = hook_status(waiting, 700).unwrap();
+        assert_eq!(
+            reading.activity,
+            Activity::NeedsConfirmation { updated_at_ms: 700 }
+        );
+        assert_eq!(reading.subject.as_deref(), Some("auth.ts"));
+
+        let working = r#"{"status":"working","cwd":"C:/code/demo/"}"#;
+        let reading = hook_status(working, 701).unwrap();
+        assert_eq!(reading.activity, Activity::Working { updated_at_ms: 701 });
+        assert_eq!(reading.subject.as_deref(), Some("demo"));
+
+        assert!(hook_status(r#"{"status":"unknown"}"#, 702).is_none());
     }
 }

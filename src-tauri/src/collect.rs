@@ -1,19 +1,24 @@
 //! Turns the local machine into the observations the core can judge.
 //!
-//! Process detection covers every catalog entry. Session files are only read
-//! for the agents whose format was verified: Claude Code, Claude Desktop, Codex,
-//! Kimi, and Kimi Code. An agent with nothing but a process still gets a lamp;
-//! it is just a quieter one.
+//! Process detection covers every catalog entry. Session files are read for the
+//! agents whose format was verified (Claude Code, Claude Desktop, Codex, Kimi,
+//! and Kimi Code), plus optional hook files written inside Fanal's own folder
+//! (`%APPDATA%\Fanal\hooks\<agent-id>.json`).
 
-use fanal_core::{builtin_catalog, Activity, Observation, SessionReading};
+use fanal_core::{builtin_catalog, Activity, AgentId, Observation, SessionReading};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{ProcessesToUpdate, System};
+
+const INSTALL_CACHE_TTL: Duration = Duration::from_secs(300);
 
 pub struct Collector {
     system: System,
     home: PathBuf,
+    installed_cache: HashMap<AgentId, Option<PathBuf>>,
+    installed_scanned_at: Option<Instant>,
 }
 
 impl Collector {
@@ -21,13 +26,29 @@ impl Collector {
         Collector {
             system: System::new(),
             home: home_dir(),
+            installed_cache: HashMap::new(),
+            installed_scanned_at: None,
+        }
+    }
+
+    fn ensure_install_cache(&mut self) {
+        let stale = self
+            .installed_scanned_at
+            .map(|at| at.elapsed() >= INSTALL_CACHE_TTL)
+            .unwrap_or(true);
+        if stale {
+            self.installed_cache = scan_installed_executables();
+            self.installed_scanned_at = Some(Instant::now());
         }
     }
 
     pub fn observe(&mut self) -> Vec<Observation> {
+        self.ensure_install_cache();
         self.system.refresh_processes(ProcessesToUpdate::All, true);
         let running = running_exes(&self.system);
+        let hooks = hooks_dir();
 
+        #[allow(unused_mut)]
         let mut observations: Vec<Observation> = builtin_catalog()
             .into_iter()
             .map(|profile| {
@@ -39,30 +60,49 @@ impl Collector {
                     })
                     .collect();
                 let process_running = !live.is_empty();
+                let instances = if process_running {
+                    top_level_instance_count(&live)
+                } else {
+                    0
+                };
                 // ChatGPT satisfies Codex's process list, and a helper can share
-                // an image name. Neither one owns the session file.
+                // an image name. Neither one owns the rollout session file.
                 let owners: Vec<&LiveProcess> = live
                     .iter()
                     .copied()
                     .filter(|process| session_owner(profile.id, process))
                     .collect();
-                let reading = if owners.is_empty() {
+                let native = if owners.is_empty() {
                     None
                 } else {
                     session_reading(profile.id, &self.home, &owners)
                 };
+                let hook = if process_running {
+                    hook_reading(&hooks, profile.id, &live)
+                } else {
+                    None
+                };
+                let reading = pick_stronger_reading(hook, native);
+                let installed = process_running
+                    || self
+                        .installed_cache
+                        .get(&profile.id)
+                        .and_then(|entry| entry.as_ref())
+                        .is_some();
+
                 Observation {
                     id: profile.id,
-                    installed: process_running || program_installed(profile.id, &profile.processes),
+                    installed,
                     process_running,
                     activity: reading.as_ref().map(|reading| reading.activity),
                     subject: reading.and_then(|reading| reading.subject),
+                    instances,
                 }
             })
             .collect();
 
-        // A fixed board for screenshots and for trying the amber state. Release
-        // builds ignore it, so a stray variable cannot turn the lamps into fiction.
+        // A fixed board for screenshots and for trying the red/green/yellow states.
+        // Release builds ignore it, so a stray variable cannot turn lamps into fiction.
         #[cfg(debug_assertions)]
         if std::env::var_os("FANAL_DEMO").is_some() {
             apply_demo(&mut observations);
@@ -71,95 +111,181 @@ impl Collector {
     }
 }
 
+fn reading_rank(reading: &SessionReading) -> (u8, u64) {
+    match reading.activity {
+        Activity::NeedsConfirmation { updated_at_ms } => (2, updated_at_ms),
+        Activity::Working { updated_at_ms } => (1, updated_at_ms),
+        Activity::Idle { updated_at_ms } => (0, updated_at_ms),
+    }
+}
+
+fn pick_stronger_reading(
+    first: Option<SessionReading>,
+    second: Option<SessionReading>,
+) -> Option<SessionReading> {
+    match (first, second) {
+        (Some(a), Some(b)) => {
+            if reading_rank(&a) >= reading_rank(&b) {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Count independent top-level processes for one agent so multi-process
+/// Electron apps (1 main + 10 renderer helpers) count as 1 instance while 3
+/// separate CLI sessions count as 3.
+fn top_level_instance_count(live: &[&LiveProcess]) -> usize {
+    if live.is_empty() {
+        return 0;
+    }
+    let pids: HashSet<u32> = live.iter().map(|p| p.pid).collect();
+    let roots = live
+        .iter()
+        .filter(|p| p.parent_pid.map(|ppid| !pids.contains(&ppid)).unwrap_or(true))
+        .count();
+    roots.max(1)
+}
+
 /// Codex waiting on a confirmation, Claude Code mid-task, Claude Desktop open
-/// with nothing running, everything else closed.
+/// with nothing running, Cursor installed and closed.
 #[cfg(debug_assertions)]
 fn apply_demo(observations: &mut [Observation]) {
-    use fanal_core::AgentId;
     let now = now_ms();
     for observation in observations {
-        let (running, installed, activity, subject) = match observation.id {
+        let (running, installed, activity, subject, instances) = match observation.id {
             AgentId::Codex => (
                 true,
                 true,
-                Some(Activity::NeedsConfirmation { updated_at_ms: now }),
+                Some(Activity::NeedsConfirmation {
+                    updated_at_ms: now.saturating_sub(125_000),
+                }),
                 Some("auth.ts".to_string()),
+                1,
             ),
             AgentId::ClaudeCode => (
                 true,
                 true,
-                Some(Activity::Working { updated_at_ms: now }),
+                Some(Activity::Working {
+                    updated_at_ms: now.saturating_sub(260_000),
+                }),
                 Some("fanal".to_string()),
+                2,
             ),
-            AgentId::ClaudeDesktop => (true, true, None, None),
-            AgentId::Cursor => (false, true, None, None),
-            _ => (false, false, None, None),
+            AgentId::ClaudeDesktop => (true, true, None, None, 1),
+            AgentId::Cursor => (false, true, None, None, 0),
+            _ => (false, false, None, None, 0),
         };
         observation.installed = installed;
         observation.process_running = running;
         observation.activity = activity;
         observation.subject = subject;
+        observation.instances = instances;
     }
 }
 
-/// Whether one of the program's executables can be started from this machine.
-/// A running process already answers that; this covers the one that is closed.
-fn program_installed(id: fanal_core::AgentId, names: &[&str]) -> bool {
+/// Scan the Windows Uninstall registry hives ONCE and match every catalog entry
+/// in memory, falling back to App Paths per entry.
+fn scan_installed_executables() -> HashMap<AgentId, Option<PathBuf>> {
+    let mut map = HashMap::new();
     #[cfg(windows)]
     {
-        let _ = id;
-        names.iter().any(|name| app_registered(name))
+        let entries = read_uninstall_entries();
+        for profile in builtin_catalog() {
+            let found = profile.processes.iter().find_map(|name| {
+                let wanted = name.to_ascii_lowercase();
+                let from_uninstall = entries.iter().find_map(|entry| {
+                    if display_matches(&entry.display, &wanted) {
+                        executable_from(&entry.icon, &entry.location, name)
+                    } else {
+                        None
+                    }
+                });
+                let path = from_uninstall.or_else(|| app_path_executable(&wanted))?;
+                let lower = path.to_string_lossy().to_ascii_lowercase();
+                if belongs_to(profile.id, &lower) {
+                    Some(path)
+                } else {
+                    None
+                }
+            });
+            map.insert(profile.id, found);
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = (id, names);
-        false
+        for profile in builtin_catalog() {
+            map.insert(profile.id, None);
+        }
     }
+    map
 }
 
-/// Windows records a GUI program under its display name in the uninstall list,
-/// and a CLI under its bare name in App Paths. Either one means it is here.
 #[cfg(windows)]
-fn app_registered(name: &str) -> bool {
-    registered_executable(name).is_some()
+struct UninstallEntry {
+    display: String,
+    icon: String,
+    location: String,
 }
 
-/// The program a display name points at: its icon, then its install folder.
 #[cfg(windows)]
-fn registered_executable(name: &str) -> Option<PathBuf> {
+fn read_uninstall_entries() -> Vec<UninstallEntry> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
     };
 
-    let wanted = name.to_ascii_lowercase();
+    let mut entries = Vec::new();
     let roots = [
-        (HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\0"),
-        (HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\0"),
-        (HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\0"),
+        (
+            HKEY_CURRENT_USER,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\0",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\0",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\0",
+        ),
     ];
+
     for (root, path) in roots {
         let mut parent = std::ptr::null_mut();
         if unsafe { RegOpenKeyExW(root, wide(path).as_ptr(), 0, KEY_READ, &mut parent) } != 0 {
             continue;
         }
         let mut index = 0u32;
-        let found = loop {
+        loop {
             let mut sub = [0u16; 256];
             let mut len = sub.len() as u32;
             let status = unsafe {
-                RegEnumKeyExW(parent, index, sub.as_mut_ptr(), &mut len, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+                RegEnumKeyExW(
+                    parent,
+                    index,
+                    sub.as_mut_ptr(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
             };
-            // 259 is no more keys. 234 means this one name did not fit in 255
-            // characters; skip it, because stopping here hides every later entry.
+            // 259 = no more keys. 234 = name longer than 255 chars; skip it.
             if status == 259 {
-                break None;
+                break;
             }
             if status == 234 {
                 index += 1;
                 continue;
             }
             if status != 0 {
-                break None;
+                break;
             }
             index += 1;
             let mut child = std::ptr::null_mut();
@@ -167,22 +293,31 @@ fn registered_executable(name: &str) -> Option<PathBuf> {
                 continue;
             }
             let display = reg_string(child, "DisplayName\0");
-            let icon = reg_string(child, "DisplayIcon\0");
-            let location = reg_string(child, "InstallLocation\0");
-            unsafe { RegCloseKey(child) };
-            if display_matches(&display, &wanted)
-                && let Some(path) = executable_from(&icon, &location, name)
-            {
-                break Some(path);
+            if !display.is_empty() {
+                let icon = reg_string(child, "DisplayIcon\0");
+                let location = reg_string(child, "InstallLocation\0");
+                entries.push(UninstallEntry {
+                    display,
+                    icon,
+                    location,
+                });
             }
-        };
-        unsafe { RegCloseKey(parent) };
-        if let Some(path) = found {
-            return Some(path);
+            unsafe { RegCloseKey(child) };
         }
+        unsafe { RegCloseKey(parent) };
     }
+    entries
+}
 
-    let app = wide(&format!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{wanted}.exe\0"));
+#[cfg(windows)]
+fn app_path_executable(wanted: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+
+    let app = wide(&format!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{wanted}.exe\0"
+    ));
     for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         let mut key = std::ptr::null_mut();
         if unsafe { RegOpenKeyExW(root, app.as_ptr(), 0, KEY_READ, &mut key) } != 0 {
@@ -226,9 +361,18 @@ fn display_matches(display: &str, wanted: &str) -> bool {
 
 #[cfg(windows)]
 fn executable_from(icon: &str, location: &str, name: &str) -> Option<PathBuf> {
-    let icon = icon.split(',').next().unwrap_or(icon).trim().trim_matches('"');
+    let icon = icon
+        .split(',')
+        .next()
+        .unwrap_or(icon)
+        .trim()
+        .trim_matches('"');
     let icon_path = PathBuf::from(icon);
-    if icon_path.extension().and_then(|ext| ext.to_str()).map(|ext| ext.eq_ignore_ascii_case("exe")) == Some(true)
+    if icon_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("exe"))
+        == Some(true)
         && icon_path.is_file()
     {
         return Some(icon_path);
@@ -247,14 +391,30 @@ fn reg_string(key: windows_sys::Win32::System::Registry::HKEY, value: &str) -> S
     let mut bytes = 0u32;
     let value = wide(value);
     let first = unsafe {
-        RegGetValueW(key, std::ptr::null(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes)
+        RegGetValueW(
+            key,
+            std::ptr::null(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
     };
     if first != 0 || bytes < 2 {
         return String::new();
     }
     let mut buf = vec![0u16; (bytes as usize) / 2];
     let second = unsafe {
-        RegGetValueW(key, std::ptr::null(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut bytes)
+        RegGetValueW(
+            key,
+            std::ptr::null(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
     };
     if second != 0 {
         return String::new();
@@ -272,6 +432,7 @@ struct LiveProcess {
     name: String,
     exe: String,
     pid: u32,
+    parent_pid: Option<u32>,
     started_ms: u64,
 }
 
@@ -294,6 +455,7 @@ fn running_exes(system: &System) -> Vec<LiveProcess> {
                 .map(|path| path.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default(),
             pid: process.pid().as_u32(),
+            parent_pid: process.parent().map(|pid| pid.as_u32()),
             started_ms: process.start_time().saturating_mul(1000),
         })
         .collect()
@@ -303,13 +465,14 @@ fn running_exes(system: &System) -> Vec<LiveProcess> {
 /// app is either the Store package `WindowsApps\Claude_<version>_...` or the
 /// runtime it keeps under `Claude-3p`. The CLI is everything else under that
 /// name. A directory that merely contains the word is not the package.
-pub fn belongs_to(id: fanal_core::AgentId, exe: &str) -> bool {
-    use fanal_core::AgentId;
+pub fn belongs_to(id: AgentId, exe: &str) -> bool {
     let parts: Vec<String> = exe
         .split(['\\', '/'])
         .map(|part| part.to_ascii_lowercase())
         .collect();
-    let desktop = parts.iter().any(|part| part.starts_with("claude_") && part.contains('_'))
+    let desktop = parts
+        .iter()
+        .any(|part| part.starts_with("claude_") && part.contains('_'))
         || parts.iter().any(|part| part == "claude-3p");
     match id {
         AgentId::ClaudeDesktop => desktop,
@@ -318,10 +481,10 @@ pub fn belongs_to(id: fanal_core::AgentId, exe: &str) -> bool {
     }
 }
 
-/// The process whose session file this agent may read. A shared image name is
-/// not enough: ChatGPT keeps no Codex rollout, and a helper is not the client.
-fn session_owner(id: fanal_core::AgentId, process: &LiveProcess) -> bool {
-    use fanal_core::AgentId;
+/// The process whose native session file this agent may read. A shared image
+/// name is not enough: ChatGPT keeps no Codex rollout, and a helper is not the
+/// client.
+fn session_owner(id: AgentId, process: &LiveProcess) -> bool {
     match id {
         AgentId::Codex => process.name == "codex",
         AgentId::KimiCode => process.name == "kimi code" || process.name == "kimi-code",
@@ -329,27 +492,62 @@ fn session_owner(id: fanal_core::AgentId, process: &LiveProcess) -> bool {
     }
 }
 
-/// Every live process of this agent. The window may belong to a later one:
-/// Codex's window is `chatgpt`, while `codex` itself is a helper.
-pub fn running_pids(id: fanal_core::AgentId) -> Vec<u32> {
+/// Returns `(own_pids, ancestor_pids)` for focusing an agent. `ancestor_pids`
+/// walks parent processes up to 5 hops so CLI agents inside Windows Terminal,
+/// WezTerm, or VS Code can focus their hosting terminal window.
+pub fn window_target_pids(id: AgentId) -> (Vec<u32>, Vec<u32>) {
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::All, true);
     let wanted = process_names(id);
-    let mut found = Vec::new();
+    let mut own = Vec::new();
+    let mut pid_map: HashMap<u32, (String, Option<u32>)> = HashMap::new();
+
     for process in system.processes().values() {
+        let pid = process.pid().as_u32();
         let name = process_name(process);
+        let parent = process.parent().map(|p| p.as_u32());
+        pid_map.insert(pid, (name.clone(), parent));
+
         let exe = process
             .exe()
             .map(|path| path.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         if wanted.contains(&name.as_str()) && belongs_to(id, &exe) {
-            found.push(process.pid().as_u32());
+            own.push(pid);
         }
     }
-    found
+
+    let own_set: HashSet<u32> = own.iter().copied().collect();
+    let mut ancestors = Vec::new();
+    let mut seen: HashSet<u32> = own_set;
+
+    for start in &own {
+        let mut cursor = pid_map.get(start).and_then(|(_, parent)| *parent);
+        for _ in 0..5 {
+            let Some(ppid) = cursor else {
+                break;
+            };
+            if ppid == 0 || !seen.insert(ppid) {
+                break;
+            }
+            let Some((pname, next_parent)) = pid_map.get(&ppid) else {
+                break;
+            };
+            if matches!(
+                pname.as_str(),
+                "explorer" | "services" | "wininit" | "svchost" | "csrss" | "smss" | "system"
+            ) {
+                break;
+            }
+            ancestors.push(ppid);
+            cursor = *next_parent;
+        }
+    }
+
+    (own, ancestors)
 }
 
-fn process_names(id: fanal_core::AgentId) -> &'static [&'static str] {
+fn process_names(id: AgentId) -> &'static [&'static str] {
     builtin_catalog()
         .into_iter()
         .find(|profile| profile.id == id)
@@ -357,15 +555,27 @@ fn process_names(id: fanal_core::AgentId) -> &'static [&'static str] {
         .unwrap_or(&[])
 }
 
-fn session_reading(id: fanal_core::AgentId, home: &Path, live: &[&LiveProcess]) -> Option<SessionReading> {
-    use fanal_core::AgentId;
+fn hook_reading(dir: &Path, id: AgentId, live: &[&LiveProcess]) -> Option<SessionReading> {
+    let path = dir.join(format!("{}.json", id.as_str()));
+    if !current_file(&path, live) {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    fanal_core::hook_status(&text, modified_ms(&path))
+}
+
+fn session_reading(id: AgentId, home: &Path, live: &[&LiveProcess]) -> Option<SessionReading> {
     match id {
         AgentId::ClaudeCode => claude_reading(&[home.join(".claude").join("sessions")], live),
         AgentId::ClaudeDesktop => claude_reading(&claude_desktop_sessions(), live),
-        AgentId::Codex => file_reading(&home.join(".codex").join("sessions"), live, 4, codex_file, fanal_core::codex_activity),
-        AgentId::KimiCode => {
-            file_reading(&home.join(".kimi-code").join("sessions"), live, 6, kimi_file, fanal_core::kimi_activity)
-        }
+        AgentId::Codex => codex_file_reading(&home.join(".codex").join("sessions"), live),
+        AgentId::KimiCode => file_reading(
+            &home.join(".kimi-code").join("sessions"),
+            live,
+            6,
+            kimi_file,
+            fanal_core::kimi_activity,
+        ),
         AgentId::Kimi => kimi_desktop_reading(live),
         _ => None,
     }
@@ -377,6 +587,22 @@ fn codex_file(path: &Path) -> bool {
 
 fn kimi_file(path: &Path) -> bool {
     path.file_name().and_then(|name| name.to_str()) == Some("wire.jsonl")
+}
+
+/// Codex rollouts record `session_meta` at the very start of the file. When a
+/// rollout grows past 256 KB, also read the leading 8 KB so `cwd` is never lost.
+fn codex_file_reading(dir: &Path, live: &[&LiveProcess]) -> Option<SessionReading> {
+    let newest = newest_file(dir, 4, codex_file)?;
+    if !current_file(&newest, live) {
+        return None;
+    }
+    let (tail, truncated) = read_tail(&newest, 256 * 1024).ok()?;
+    let head = if truncated {
+        read_head(&newest, 8 * 1024).ok()
+    } else {
+        None
+    };
+    fanal_core::codex_activity_with_head(head.as_deref(), &tail, modified_ms(&newest))
 }
 
 /// Claude Desktop keeps one session directory per conversation. A new one is
@@ -429,7 +655,12 @@ fn kimi_desktop_reading(live: &[&LiveProcess]) -> Option<SessionReading> {
 /// started. No grace before the start: a file left by the previous run must
 /// not keep the lamp red or green. An unknown start time does not count.
 fn current_file(path: &Path, live: &[&LiveProcess]) -> bool {
-    let Some(started) = live.iter().map(|process| process.started_ms).filter(|started| *started > 0).min() else {
+    let Some(started) = live
+        .iter()
+        .map(|process| process.started_ms)
+        .filter(|started| *started > 0)
+        .min()
+    else {
         return false;
     };
     modified_ms(path) >= started
@@ -439,7 +670,6 @@ fn current_file(path: &Path, live: &[&LiveProcess]) -> bool {
 /// running task, which outranks an idle session. The status stands until the
 /// file changes: a long task does not rewrite it every minute.
 fn claude_reading(dirs: &[PathBuf], live: &[&LiveProcess]) -> Option<SessionReading> {
-    use fanal_core::Activity;
     let mut best: Option<(u8, u64, SessionReading)> = None;
     for dir in dirs {
         for process in live {
@@ -461,7 +691,9 @@ fn claude_reading(dirs: &[PathBuf], live: &[&LiveProcess]) -> Option<SessionRead
             let at = modified_ms(&path);
             let newer = best
                 .as_ref()
-                .map(|(best_rank, best_at, _)| rank > *best_rank || (rank == *best_rank && at > *best_at))
+                .map(|(best_rank, best_at, _)| {
+                    rank > *best_rank || (rank == *best_rank && at > *best_at)
+                })
                 .unwrap_or(true);
             if newer {
                 best = Some((rank, at, reading));
@@ -482,13 +714,17 @@ fn file_reading(
     if !current_file(&newest, live) {
         return None;
     }
-    // A rollout grows without bound. The tail is enough: a turn boundary is one line.
-    let text = read_tail(&newest, 256 * 1024).ok()?;
+    let (text, _) = read_tail(&newest, 256 * 1024).ok()?;
     parse(&text, modified_ms(&newest))
 }
 
 fn newest_file(dir: &Path, depth: usize, pred: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    fn walk(dir: &Path, depth: usize, pred: &dyn Fn(&Path) -> bool, best: &mut Option<(SystemTime, PathBuf)>) {
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        pred: &dyn Fn(&Path) -> bool,
+        best: &mut Option<(SystemTime, PathBuf)>,
+    ) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -500,7 +736,10 @@ fn newest_file(dir: &Path, depth: usize, pred: impl Fn(&Path) -> bool) -> Option
                 }
             } else if pred(&path) {
                 if let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) {
-                    let replace = best.as_ref().map(|(time, _)| modified > *time).unwrap_or(true);
+                    let replace = best
+                        .as_ref()
+                        .map(|(time, _)| modified > *time)
+                        .unwrap_or(true);
                     if replace {
                         *best = Some((modified, path));
                     }
@@ -514,22 +753,38 @@ fn newest_file(dir: &Path, depth: usize, pred: impl Fn(&Path) -> bool) -> Option
     best.map(|(_, path)| path)
 }
 
-fn read_tail(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+/// Reads up to `max_bytes` from the end of a file safely without breaking on
+/// multi-byte UTF-8 boundaries. Returns `(text, was_truncated)`.
+fn read_tail(path: &Path, max_bytes: u64) -> std::io::Result<(String, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = fs::File::open(path)?;
     let length = file.metadata()?.len();
-    if length > max_bytes {
+    let truncated = length > max_bytes;
+    if truncated {
         file.seek(SeekFrom::Start(length - max_bytes))?;
     }
-    let mut buf = String::new();
-    file.read_to_string(&mut buf)?;
-    // A seek lands mid-line. Drop that fragment so the parser sees whole records.
-    if length > max_bytes {
-        if let Some(index) = buf.find('\n') {
-            buf.replace_range(..=index, "");
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    // A byte seek can land mid-line or mid-UTF-8 codepoint. Drop up to the first
+    // newline so the parser only sees complete records.
+    let slice = if truncated {
+        if let Some(pos) = raw.iter().position(|&b| b == b'\n') {
+            &raw[pos + 1..]
+        } else {
+            &raw[..]
         }
-    }
-    Ok(buf)
+    } else {
+        &raw[..]
+    };
+    Ok((String::from_utf8_lossy(slice).into_owned(), truncated))
+}
+
+fn read_head(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    let mut raw = Vec::with_capacity(max_bytes.min(8192));
+    file.take(max_bytes as u64).read_to_end(&mut raw)?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
 fn modified_ms(path: &Path) -> u64 {
@@ -548,13 +803,22 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+pub fn app_data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(home_dir)
+        .join("Fanal")
+}
+
+/// Optional lifecycle hooks drop JSON status files here (`<agent-id>.json`).
+pub fn hooks_dir() -> PathBuf {
+    app_data_dir().join("hooks")
+}
+
 /// Where Fanal keeps its own settings. This is Fanal's directory, never an
 /// agent's.
 pub fn settings_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(home_dir);
-    base.join("Fanal").join("settings.json")
+    app_data_dir().join("settings.json")
 }
 
 pub fn load_settings() -> fanal_core::Settings {
@@ -574,14 +838,13 @@ pub fn save_settings(settings: &fanal_core::Settings) -> std::io::Result<()> {
     fs::write(path, text)
 }
 
-/// The executable to launch. A running process answers first. A closed one is
-/// taken from the uninstall entry or App Paths, so a grey row can still open.
-pub fn executable_for(id: fanal_core::AgentId) -> Option<PathBuf> {
+/// The executable to launch. A running process answers first (preferring the
+/// catalog's primary GUI image name such as `chatgpt` for Codex). A closed one
+/// is taken from the cached uninstall / App Paths scan.
+pub fn executable_for(id: AgentId) -> Option<PathBuf> {
     let wanted = process_names(id);
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::All, true);
-    // The first matching image name owns the window. A later one, such as
-    // Codex's helper, is only a fallback for launching.
     let running = wanted.iter().find_map(|wanted_name| {
         system.processes().values().find_map(|process| {
             let name = process_name(process);
@@ -590,33 +853,18 @@ pub fn executable_for(id: fanal_core::AgentId) -> Option<PathBuf> {
             }
             let exe = process.exe().map(PathBuf::from)?;
             let path = exe.to_string_lossy().to_ascii_lowercase();
-            if belongs_to(id, &path) { Some(exe) } else { None }
+            if belongs_to(id, &path) {
+                Some(exe)
+            } else {
+                None
+            }
         })
     });
     if running.is_some() {
         return running;
     }
-    #[cfg(windows)]
-    {
-        wanted.iter().find_map(|name| {
-            let path = registered_executable(name)?;
-            let text = path.to_string_lossy().to_ascii_lowercase();
-            let owned = session_owner(
-                id,
-                &LiveProcess {
-                    name: (*name).to_string(),
-                    exe: text.clone(),
-                    pid: 0,
-                    started_ms: 0,
-                },
-            );
-            if belongs_to(id, &text) && owned { Some(path) } else { None }
-        })
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+    let scanned = scan_installed_executables();
+    scanned.get(&id).cloned().flatten()
 }
 
 pub fn now_ms() -> u64 {
@@ -630,7 +878,7 @@ pub fn now_ms() -> u64 {
 mod tests {
     #[cfg(windows)]
     use super::display_matches;
-    use super::belongs_to;
+    use super::{belongs_to, read_tail, top_level_instance_count, LiveProcess};
     use fanal_core::AgentId;
 
     #[cfg(windows)]
@@ -660,6 +908,53 @@ mod tests {
         assert!(belongs_to(AgentId::ClaudeCode, folder));
         assert!(belongs_to(AgentId::ClaudeCode, cli));
     }
+
+    #[test]
+    fn read_tail_handles_multibyte_utf8_boundary_without_error() {
+        let path = std::env::temp_dir().join(format!("fanal-utf8-{}.jsonl", std::process::id()));
+        let content = "{\"note\":\"中文路径测试第一行\"}\n{\"type\":\"ok\"}\n";
+        std::fs::write(&path, content).unwrap();
+        // Seek right into the middle of a multi-byte Chinese character.
+        let (tail, truncated) = read_tail(&path, 25).unwrap();
+        assert!(truncated);
+        assert_eq!(tail.trim(), "{\"type\":\"ok\"}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn top_level_instance_count_collapses_child_helpers() {
+        let parent = LiveProcess {
+            name: "cursor".into(),
+            exe: String::new(),
+            pid: 100,
+            parent_pid: Some(1),
+            started_ms: 1,
+        };
+        let child1 = LiveProcess {
+            name: "cursor".into(),
+            exe: String::new(),
+            pid: 101,
+            parent_pid: Some(100),
+            started_ms: 2,
+        };
+        let child2 = LiveProcess {
+            name: "cursor".into(),
+            exe: String::new(),
+            pid: 102,
+            parent_pid: Some(100),
+            started_ms: 3,
+        };
+        assert_eq!(top_level_instance_count(&[&parent, &child1, &child2]), 1);
+
+        let cli2 = LiveProcess {
+            name: "claude".into(),
+            exe: String::new(),
+            pid: 200,
+            parent_pid: Some(50),
+            started_ms: 4,
+        };
+        assert_eq!(top_level_instance_count(&[&parent, &child1, &cli2]), 2);
+    }
 }
 
 #[cfg(test)]
@@ -668,14 +963,15 @@ fn live_process(pid: u32) -> LiveProcess {
         name: "claude".to_string(),
         exe: r"c:\users\me\appdata\local\claude-3p\claude.exe".to_string(),
         pid,
+        parent_pid: None,
         started_ms: 1,
     }
 }
 
 #[cfg(test)]
 mod session_tests {
-    use super::{claude_reading, live_process};
-    use fanal_core::Activity;
+    use super::{claude_reading, hook_reading, live_process};
+    use fanal_core::{Activity, AgentId};
 
     #[test]
     fn a_running_session_in_an_older_directory_still_wins() {
@@ -687,15 +983,22 @@ mod session_tests {
         std::fs::create_dir_all(&older).unwrap();
         std::fs::create_dir_all(&newer).unwrap();
         std::fs::create_dir_all(&empty).unwrap();
-        std::fs::write(older.join("42.json"), r#"{"status":"busy","cwd":"C:/work/notes"}"#).unwrap();
-        std::fs::write(newer.join("99.json"), r#"{"status":"idle","cwd":"C:/work/finished"}"#).unwrap();
+        std::fs::write(
+            older.join("42.json"),
+            r#"{"status":"busy","cwd":"C:/work/notes"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            newer.join("99.json"),
+            r#"{"status":"idle","cwd":"C:/work/finished"}"#,
+        )
+        .unwrap();
 
         let running = live_process(42);
         let idle = live_process(99);
-        // Newest first, and an empty directory in front of that. Neither may hide
-        // the task that is still running in the older directory.
-        let reading = claude_reading(&[empty.clone(), newer.clone(), older.clone()], &[&idle, &running])
-            .expect("a live session");
+        let reading =
+            claude_reading(&[empty.clone(), newer.clone(), older.clone()], &[&idle, &running])
+                .expect("a live session");
         assert!(matches!(reading.activity, Activity::Working { .. }));
         assert_eq!(reading.subject.as_deref(), Some("notes"));
 
@@ -705,10 +1008,34 @@ mod session_tests {
         )
         .unwrap();
         let waiting = live_process(7);
-        let reading = claude_reading(&[empty, newer, older], &[&idle, &running, &waiting]).expect("a confirmation");
+        let reading =
+            claude_reading(&[empty, newer, older], &[&idle, &running, &waiting])
+                .expect("a confirmation");
         assert!(matches!(reading.activity, Activity::NeedsConfirmation { .. }));
         assert_eq!(reading.subject.as_deref(), Some("auth"));
         let _ = std::fs::remove_dir_all(&root);
     }
-}
 
+    #[test]
+    fn hook_reading_reads_live_hook_and_ignores_stale_hook() {
+        let root = std::env::temp_dir().join(format!("fanal-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("cursor.json"),
+            r#"{"status":"needs_approval","subject":"billing.ts"}"#,
+        )
+        .unwrap();
+
+        let live = live_process(55);
+        let reading = hook_reading(&root, AgentId::Cursor, &[&live]).expect("live hook");
+        assert!(matches!(reading.activity, Activity::NeedsConfirmation { .. }));
+        assert_eq!(reading.subject.as_deref(), Some("billing.ts"));
+
+        let mut future_proc = live_process(56);
+        future_proc.started_ms = u64::MAX - 1;
+        assert!(hook_reading(&root, AgentId::Cursor, &[&future_proc]).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

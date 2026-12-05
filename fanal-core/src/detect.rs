@@ -13,6 +13,16 @@ pub enum Activity {
     Idle { updated_at_ms: u64 },
 }
 
+impl Activity {
+    pub fn updated_at_ms(self) -> u64 {
+        match self {
+            Activity::Working { updated_at_ms }
+            | Activity::NeedsConfirmation { updated_at_ms }
+            | Activity::Idle { updated_at_ms } => updated_at_ms,
+        }
+    }
+}
+
 /// One observed agent, before any policy is applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
@@ -25,6 +35,8 @@ pub struct Observation {
     pub activity: Option<Activity>,
     /// A short, already-sanitised description such as a file name. Optional.
     pub subject: Option<String>,
+    /// Number of live top-level processes or sessions observed for this agent.
+    pub instances: usize,
 }
 
 /// The clock the judgement is given. A session reading is either passed in or
@@ -63,11 +75,25 @@ fn judge(profile: &AgentProfile, observation: &Observation, evidence: Evidence) 
         String::new()
     };
 
+    let updated_at_ms = if from_session && lamp != Lamp::Grey {
+        activity.map(Activity::updated_at_ms)
+    } else {
+        None
+    };
+
+    let instances = if observation.process_running {
+        observation.instances.max(1)
+    } else {
+        0
+    };
+
     AgentSnapshot {
         id: profile.id,
         lamp,
         detail,
         from_session,
+        updated_at_ms,
+        instances,
     }
 }
 
@@ -90,6 +116,7 @@ pub fn classify(observations: &[Observation], settings: &Settings, evidence: Evi
                     installed: false,
                     activity: None,
                     subject: None,
+                    instances: 0,
                 });
             judge(&profile, &observation, evidence)
         })
@@ -115,6 +142,7 @@ mod tests {
             installed: true,
             activity,
             subject: Some("auth.ts".to_string()),
+            instances: usize::from(running),
         }
     }
 
@@ -261,24 +289,32 @@ mod tests {
                 lamp: Lamp::Green,
                 detail: String::new(),
                 from_session: true,
+                updated_at_ms: Some(999_000),
+                instances: 1,
             },
             AgentSnapshot {
                 id: AgentId::Cursor,
                 lamp: Lamp::Red,
                 detail: String::new(),
                 from_session: true,
+                updated_at_ms: Some(998_000),
+                instances: 1,
             },
             AgentSnapshot {
                 id: AgentId::Kimi,
                 lamp: Lamp::Yellow,
                 detail: String::new(),
                 from_session: false,
+                updated_at_ms: None,
+                instances: 1,
             },
             AgentSnapshot {
                 id: AgentId::Devin,
                 lamp: Lamp::Grey,
                 detail: String::new(),
                 from_session: false,
+                updated_at_ms: None,
+                instances: 0,
             },
         ];
         let severity = Severity::from_snapshots(&snapshots);
@@ -329,5 +365,25 @@ mod tests {
         assert!(settings.enabled(AgentId::ClaudeCode));
         assert!(!settings.enabled(AgentId::Cursor));
         assert!(!settings.enabled(AgentId::Kimi));
+        assert!(!settings.sound_on_attention);
+        assert!(!settings.maximize_on_open);
+        assert!(!settings.muted);
+    }
+
+    #[test]
+    fn working_and_confirmation_preserve_updated_at_and_instances() {
+        let mut obs = observe(
+            AgentId::ClaudeCode,
+            true,
+            Some(Activity::Working {
+                updated_at_ms: 995_000,
+            }),
+        );
+        obs.instances = 3;
+        let snapshots = classify(&[obs], &Settings::default(), evidence());
+        let claude = snapshots.iter().find(|s| s.id == AgentId::ClaudeCode).unwrap();
+        assert_eq!(claude.lamp, Lamp::Green);
+        assert_eq!(claude.updated_at_ms, Some(995_000));
+        assert_eq!(claude.instances, 3);
     }
 }

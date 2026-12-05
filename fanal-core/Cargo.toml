@@ -1,6 +1,6 @@
 [package]
 name = "fanal-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Decides which lamp Fanal shows for a desktop coding agent."
 license = "MIT"

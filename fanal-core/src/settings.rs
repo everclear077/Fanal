@@ -126,6 +126,15 @@ impl Default for Theme {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NotchPosition {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
 /// Whether one catalog entry is watched at all.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentConfig {
@@ -141,6 +150,18 @@ pub struct Settings {
     pub language: Language,
     /// Grow the lip on its own when something needs the user.
     pub alert_on_attention: bool,
+    /// Play a subtle audio chime when a confirmation arrives or a task stops.
+    #[serde(default)]
+    pub sound_on_attention: bool,
+    /// Maximise the agent's window when clicking its row; otherwise restore and focus.
+    #[serde(default)]
+    pub maximize_on_open: bool,
+    /// Silence auto-popups and audio chimes temporarily (Do Not Disturb).
+    #[serde(default)]
+    pub muted: bool,
+    /// Where along the top edge of the screen the notch anchors.
+    #[serde(default)]
+    pub notch_position: NotchPosition,
     /// Unknown ids are dropped. A file that still names an agent this version
     /// no longer watches, such as one removed from the catalog, still loads.
     #[serde(deserialize_with = "deserialize_agents")]
@@ -153,6 +174,10 @@ impl Default for Settings {
             theme: Theme::Dark,
             language: Language::System,
             alert_on_attention: true,
+            sound_on_attention: false,
+            maximize_on_open: false,
+            muted: false,
+            notch_position: NotchPosition::Center,
             agents: AgentId::ALL
                 .into_iter()
                 .map(|id| AgentConfig { id, enabled: true })

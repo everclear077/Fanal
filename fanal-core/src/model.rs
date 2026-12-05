@@ -126,6 +126,13 @@ pub struct AgentSnapshot {
     /// True when a session file decided the colour. On a grey lamp it means the
     /// program is installed, which is what keeps a closed row in the list.
     pub from_session: bool,
+    /// Unix timestamp in ms when the current session reading was last updated.
+    /// Lets the UI show elapsed running/waiting time without reading chat text.
+    #[serde(default)]
+    pub updated_at_ms: Option<u64>,
+    /// Number of live processes/sessions observed for this agent (0 when closed).
+    #[serde(default)]
+    pub instances: usize,
 }
 
 /// The single fact the lip and the tray icon need.
