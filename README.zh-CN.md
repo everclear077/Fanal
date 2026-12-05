@@ -8,7 +8,7 @@ Fanal 看着这台电脑上的编程 Agent，把它们排在屏幕顶上的一�
 
 [English](README.md)
 
-收起来只是一小条黑边，窗口也只有这么高，下面的浏览器标签还能点。某个 Agent 要你看一眼，或者一个正在跑的任务停了，它会自己弹开。鼠标放上去，面板就全部展开。鼠标移开，或者点到别处，它就收回去。点一行，那个 Agent 自己的窗口会到前台，并且最大化。确认框里的问题，Fanal 不替你回答。
+收起来只是一小条 11px 顶边刘海，内置微型状态灯点，窗口也只有这么高，下面的浏览器标签还能点。某个 Agent 要你看一眼，或者一个正在跑的任务停了，它会自己弹开（勿扰模式下除外）。鼠标停顿在上面或直接点击刘海，面板就会全部展开。鼠标移开、按 `Esc` 或点到别处，它就收回去。点一行（或展开时按 `1`–`9`），那个 Agent 自己的窗口（或 CLI Agent 所在的终端窗口）就会切到前台。确认框里的问题，Fanal 不替你回答。
 
 ![面板展开，Codex 在等待，Claude Code 在工作](docs/images/panel.png)
 
@@ -19,17 +19,22 @@ Fanal 看着这台电脑上的编程 Agent，把它们排在屏幕顶上的一�
 
 ## 设置
 
-面板底部的齿轮打开设置：监视哪些 Agent、刘海要不要自己弹开，以及语言和主题。设置保存在 `%APPDATA%\Fanal\settings.json`，这是 Fanal 自己的目录，不是任何一个 Agent 的。
+面板底部的齿轮打开设置：语言、主题、刘海位置（靠左 / 居中 / 靠右）、自动弹出与轻量提示音、打开窗口时是否最大化、开机自启、监视哪些 Agent，以及快速打开本地 Hook 目录。改动即时自动保存在 `%APPDATA%\Fanal\settings.json`，这是 Fanal 自己的目录，不是任何一个 Agent 的。
 
 ![设置](docs/images/settings.png)
 
-托盘里的灯跟着整块面板上最紧急的颜色走。红灯优先于绿灯，绿灯优先于黄灯，黄灯优先于灰灯。
+托盘里的灯跟着整块面板上最紧急的颜色走。红灯优先于绿灯，绿灯优先于黄灯，黄灯优先于灰灯。左键点托盘图标可展开/收起面板，右键菜单提供展开/收起、勿扰模式、设置、开机自启与退出 Fanal。
 
 ## 它监视哪些
 
 Claude Code、Claude Desktop、Cursor、DeepSeek Harness、Codex、Kimi、Kimi Code、Gemini、Trae、Kiro、Qoder、Antigravity、OpenCode 和 Devin。Codex 和 ChatGPT 桌面版是同一个程序，共用一盏灯。
 
-每个 Agent 都从进程判断。Claude Code、Claude Desktop、Codex、Kimi 和 Kimi Code 另外有一份拿真实文件核过格式的会话文件，所以这五个能说出自己在做什么，而不只是在不在跑。细节，包括 Fanal 拒绝从会话文件里读什么，写在 [docs/agents.zh-CN.md](docs/agents.zh-CN.md)。
+每个 Agent 都从进程判断。Claude Code、Claude Desktop、Codex、Kimi 和 Kimi Code 另外有一份拿真实文件核过格式的会话文件，所以这五个能说出自己在做什么，而不只是在不在跑。任意 Agent 还可以通过 Fanal 的本地 Hook 目录（`%APPDATA%\Fanal\hooks\<agent-id>.json`）上报实时状态。细节，包括 Fanal 拒绝从会话文件里读什么，写在 [docs/agents.zh-CN.md](docs/agents.zh-CN.md)。
+
+## 快捷键与托盘
+
+- 面板展开时，按 `1`–`9` 可直接切到对应行窗口，按 `↑` / `↓` 与 `Enter` 键盘选择，按 `Esc` 返回或收起。
+- 左键点击托盘图标可展开/收起面板，右键菜单提供展开/收起、勿扰模式、设置、开机自动启动与退出 Fanal。
 
 ## 构建
 

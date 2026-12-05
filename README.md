@@ -8,7 +8,7 @@ There is no status line under the name. Grey means the program is not running. Y
 
 [中文说明](README.zh-CN.md)
 
-At rest it is a short black lip. The window is only that tall, so the browser tabs under it stay clickable. It opens by itself when an agent needs you, or when a task that was running has stopped, and it opens all the way while the pointer is over it. Move the pointer away, or click somewhere else, and it closes. Click a row and that agent's window comes to the front, maximised. Fanal does not answer the prompt.
+At rest it is a slim 11px notch lip with subtle mini status dots showing active lamps, so the browser tabs under it stay clickable. It opens on its own when an agent needs you or when a running task finishes (unless muted), and expands when you pause your pointer over it or click the lip. Move away, press `Esc`, or click elsewhere and it closes. Click a row (or press `1`–`9` while open) to bring that agent's window — or the hosting terminal for CLI agents — to the front. Fanal does not answer the prompt.
 
 ![The panel open, with Codex waiting and Claude Code working](docs/images/panel.png)
 
@@ -19,17 +19,22 @@ The notch at rest, and the same notch after it opened itself because Codex is wa
 
 ## Settings
 
-The gear at the bottom of the panel opens settings: which agents are watched, whether the notch opens by itself, and the language and theme. Settings are kept in `%APPDATA%\Fanal\settings.json`, which is Fanal's own directory and never an agent's.
+The gear at the bottom of the panel opens settings: language, theme, notch position (left / center / right), auto-open and subtle chime alerts, whether opening a row maximises the window, launch at login, which agents are watched, and quick access to the local hooks folder. Changes save automatically to `%APPDATA%\Fanal\settings.json`, which is Fanal's own directory and never an agent's.
 
 ![Settings](docs/images/settings.png)
 
-A lamp in the tray follows the most urgent colour on the board. Red outranks green, green outranks yellow, yellow outranks grey.
+A lamp in the tray follows the most urgent colour on the board. Red outranks green, green outranks yellow, yellow outranks grey. Left-clicking the tray icon toggles the panel; right-clicking offers Show/Hide, Do Not Disturb, Settings, Launch at Login, and Quit.
 
 ## What it watches
 
 Claude Code, Claude Desktop, Cursor, DeepSeek Harness, Codex, Kimi, Kimi Code, Gemini, Trae, Kiro, Qoder, Antigravity, OpenCode, and Devin. The Codex app and the ChatGPT desktop app are the same program, so they share one lamp.
 
-Every agent is detected from its process. Claude Code, Claude Desktop, Codex, Kimi, and Kimi Code also have a session file whose format was checked against real files, so those five can say what they are doing rather than only that they are running. The details, including what Fanal refuses to read out of a session file, are in [docs/AGENTS.md](docs/AGENTS.md).
+Every agent is detected from its process. Claude Code, Claude Desktop, Codex, Kimi, and Kimi Code also have a session file whose format was checked against real files, so those five can say what they are doing rather than only that they are running. Any agent can also push live status through Fanal's local hooks folder (`%APPDATA%\Fanal\hooks\<agent-id>.json`). The details, including what Fanal refuses to read out of a session file, are in [docs/AGENTS.md](docs/AGENTS.md).
+
+## Keyboard & Tray
+
+- While the panel is open, press `1`–`9` to focus the corresponding row, `↑` / `↓` and `Enter` to navigate, or `Esc` to go back / collapse.
+- Left-click the tray icon to toggle the panel; right-click for Show/Hide, Do Not Disturb, Settings, Launch at Login, and Quit.
 
 ## Build
 
