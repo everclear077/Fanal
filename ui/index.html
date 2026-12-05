@@ -6,36 +6,123 @@
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
-  <div id="panel" data-view="idle" data-page="agents" data-theme="dark">
-    <div id="lip"></div>
+  <div id="panel" data-view="idle" data-page="agents" data-theme="dark" data-severity="grey">
+    <div id="lip" role="button" tabindex="0" aria-label="Fanal">
+      <div id="lip-dots"></div>
+    </div>
+
     <div id="sheet">
-    <div id="body">
-      <div id="agents">
-        <div id="list"></div>
-        <div id="rule"></div>
-        <div id="quiet"></div>
-        <div id="foot">
-          <button id="gear" type="button" aria-label="Settings">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7" />
-              <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M12 3.2 13.6 5.4 16.3 5.1 17.2 7.6 19.5 9.1 18.7 11.6 19.5 14.1 17.2 15.6 16.3 18.1 13.6 17.8 12 20 10.4 17.8 7.7 18.1 6.8 15.6 4.5 14.1 5.3 11.6 4.5 9.1 6.8 7.6 7.7 5.1 10.4 5.4Z" />
-            </svg>
-          </button>
+      <div id="body">
+        <div id="agents">
+          <div id="list"></div>
+          <div id="empty" hidden>
+            <p class="empty-title" data-i18n="emptyTitle"></p>
+            <button id="empty-open" type="button" class="ghost-btn" data-i18n="openSettings"></button>
+          </div>
+          <div id="rule" hidden></div>
+          <div id="quiet"></div>
+          <div id="foot">
+            <div id="summary"></div>
+            <div id="toast" hidden></div>
+            <div class="foot-actions">
+              <button id="mute" type="button" class="icon-btn" aria-label="Mute alerts">
+                <svg class="ico-sound" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+                  <path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" d="M13.73 21a2 2 0 0 1-3.46 0" />
+                </svg>
+                <svg class="ico-muted" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" d="M13.73 21a2 2 0 0 1-3.46 0" />
+                  <path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" d="M18.63 13A17.89 17.89 0 0 1 18 8a6 6 0 0 0-9.33-5" />
+                  <path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" d="M6.26 6.26A5.86 5.86 0 0 0 6 8c0 7-3 9-3 9h14" />
+                  <line x1="2" y1="2" x2="22" y2="22" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" />
+                </svg>
+              </button>
+              <button id="gear" type="button" class="icon-btn" aria-label="Settings">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.75" />
+                  <path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" d="M12 3.2 13.6 5.4 16.3 5.1 17.2 7.6 19.5 9.1 18.7 11.6 19.5 14.1 17.2 15.6 16.3 18.1 13.6 17.8 12 20 10.4 17.8 7.7 18.1 6.8 15.6 4.5 14.1 5.3 11.6 4.5 9.1 6.8 7.6 7.7 5.1 10.4 5.4Z" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div id="settings">
+          <div class="set-head">
+            <button id="back" type="button" class="back-btn" aria-label="Back">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 18l-6-6 6-6" />
+              </svg>
+              <span data-i18n="back"></span>
+            </button>
+            <h1 data-i18n="settings"></h1>
+            <span id="saved-badge" data-i18n="saved"></span>
+          </div>
+
+          <div class="set-scroll">
+            <section class="set-section">
+              <h2 data-i18n="language"></h2>
+              <div id="language" class="seg"></div>
+            </section>
+
+            <section class="set-section">
+              <h2 data-i18n="appearance"></h2>
+              <div id="theme" class="seg"></div>
+            </section>
+
+            <section class="set-section">
+              <h2 data-i18n="position"></h2>
+              <div id="position" class="seg"></div>
+            </section>
+
+            <section class="set-section">
+              <h2 data-i18n="behavior"></h2>
+              <div class="toggle-group">
+                <label class="toggle-row">
+                  <span class="toggle-label" data-i18n="alert"></span>
+                  <input type="checkbox" id="alert" class="switch-input" />
+                  <span class="switch" aria-hidden="true"></span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-label" data-i18n="sound"></span>
+                  <input type="checkbox" id="sound" class="switch-input" />
+                  <span class="switch" aria-hidden="true"></span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-label" data-i18n="maximize"></span>
+                  <input type="checkbox" id="maximize" class="switch-input" />
+                  <span class="switch" aria-hidden="true"></span>
+                </label>
+                <label class="toggle-row">
+                  <span class="toggle-label" data-i18n="autostart"></span>
+                  <input type="checkbox" id="autostart" class="switch-input" />
+                  <span class="switch" aria-hidden="true"></span>
+                </label>
+              </div>
+            </section>
+
+            <section class="set-section">
+              <div class="section-head">
+                <h2 data-i18n="connected"></h2>
+                <div class="quick-links">
+                  <button id="pick-installed" type="button" class="link-btn" data-i18n="onlyInstalled"></button>
+                  <button id="pick-all" type="button" class="link-btn" data-i18n="enableAll"></button>
+                </div>
+              </div>
+              <div id="grid"></div>
+            </section>
+
+            <div class="set-foot">
+              <button id="hooks-btn" type="button" class="hooks-btn">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+                </svg>
+                <span data-i18n="openHooks"></span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
-      <form id="settings">
-        <h1 data-i18n="settings"></h1>
-        <h2 data-i18n="language"></h2>
-        <div id="language" class="seg"></div>
-        <h2 data-i18n="appearance"></h2>
-        <div id="theme" class="seg"></div>
-        <h2 data-i18n="notch"></h2>
-        <label class="check"><input type="checkbox" id="alert" /><span data-i18n="alert"></span></label>
-        <h2 data-i18n="connected"></h2>
-        <div id="grid"></div>
-        <div class="done"><button type="submit" data-i18n="done"></button></div>
-      </form>
-    </div>
     </div>
   </div>
   <script src="marks.js"></script>
